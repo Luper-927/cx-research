@@ -63,6 +63,8 @@ The published site is one self-contained `index.html`, built from `src/` by `nod
 
 **The journal** is a hash chain of records (`cx.log/0.1`) bound to a hash of the workspace contents. It is local and **unsigned**: it detects accidental damage and partial edits. It cannot detect someone who can rewrite the whole browser storage.
 
+**Integrity gate (Alpha 2, step 1).** Whenever a workspace is loaded from storage, CX checks that the workspace record's anchors match what storage actually holds: the contents root, the journal head record and its hash, and no journal records beyond the head. If they disagree, every change is refused with `E_INTEGRITY` instead of being sealed into the journal, so a normal write can no longer turn damaged or externally edited contents into a journal that verifies as valid. Reading, searching, verifying and exporting still work. The check runs when a workspace is loaded (opening, reloading, or another tab announcing a change), not before every write, so changes made behind an already-open tab are caught when that tab reloads or verifies. There is no in-app repair yet: export the workspace and import it as a new one.
+
 ## Build and test
     node scripts/verify-sources.js   # every file matches SOURCES.sha256
     node build.js            # dist/index.html
