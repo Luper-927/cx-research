@@ -57,6 +57,17 @@ CX.store = (function () {
     return { valid: issues.length === 0, count: recs.length, issues, head: last ? last.hash : CX.ZERO };
   }
 
+  // Reads the stored content for each hash key and re-hashes it. Missing = no stored content; corrupt = content that no longer matches its hash.
+  async function blobState(hashes) {
+    const got = await idb.tx('blobs', 'readonly', (s) => Promise.all(hashes.map((x) => idb.req(s.blobs.get(x)))));
+    const missing = new Set(), corrupt = new Set();
+    for (let i = 0; i < hashes.length; i++) {
+      if (got[i] === undefined) missing.add(hashes[i]);
+      else if ((await sha256(got[i].content)) !== hashes[i]) corrupt.add(hashes[i]);
+    }
+    return { missing, corrupt };
+  }
+
   // ---- integrity anchors (Alpha 2) ----
   // 1. The workspace record anchors what storage should hold: the contents root, the journal head and its hash.
   // 2. A second anchor record (meta store, key 'anchor:<workspace id>') is written in the SAME transaction as every commit,
@@ -173,6 +184,12 @@ CX.store = (function () {
             if (!got || got.hash !== was.hash || got.type !== was.type) throw integrityError(['A stored entry (' + pth + ') changed outside CX.']);
           }
           if ((await idb.req(s.entries.index('ws').count(id))) !== w.entries.size) throw integrityError(['The number of stored entries differs from what CX last saw.']);
+          // Every stored entry must still be what the cache says, not only the ones this change touches. The fields compared are exactly
+          // the ones the contents root is built from (path, type, hash). Synchronous on purpose: hashing here would let the transaction auto-commit.
+          for (const got of await idb.req(s.entries.index('ws').getAll(id))) {
+            const was = w.entries.get(got.path);
+            if (!was || was.type !== got.type || (was.hash || '') !== (got.hash || '')) throw integrityError(['A stored entry (' + got.path + ') changed outside CX.']);
+          }
         }
         for (const b of plan.blobs || []) s.blobs.put(b);
         for (const p of dels) s.entries.delete([id, p]);
@@ -389,8 +406,8 @@ CX.store = (function () {
       const bound = new Map();
       recs.forEach((r) => { if ((r.type === 'snapshot.created' || r.type === 'snapshot.salvaged') && r.data && typeof r.data.id === 'string') bound.set(r.data.id, r.data.root); });
       const all = [...new Set(snaps.flatMap((sn) => sn.entries.filter((e) => e.type === 'file').map((e) => e.hash)))];
-      const here = await idb.tx('blobs', 'readonly', (s) => Promise.all(all.map((x) => idb.req(s.blobs.getKey(x)))));
-      const have = new Set(all.filter((x, i) => here[i] !== undefined));
+      const bs = await blobState(all);
+      const have = new Set(all.filter((x) => !bs.missing.has(x)));
       const out = [];
       for (const sn of snaps) {
         const tag = 'Snapshot ' + String(sn.id).slice(0, 10);
@@ -400,6 +417,8 @@ CX.store = (function () {
         else if (bound.get(sn.id) !== sn.root) out.push(tag + ' does not match the state recorded for it in the journal.');
         const gone = new Set(sn.entries.filter((e) => e.type === 'file' && !have.has(e.hash)).map((e) => e.hash)).size;
         if (gone) out.push(tag + ' is missing ' + gone + ' stored file version(s).');
+        const bad = new Set(sn.entries.filter((e) => e.type === 'file' && bs.corrupt.has(e.hash)).map((e) => e.hash)).size;
+        if (bad) out.push(tag + ' has ' + bad + ' stored file version(s) that fail their integrity check.');
       }
       return out;
     }
@@ -417,9 +436,9 @@ CX.store = (function () {
       for (const m of await this._snapshotIssues(recs, await this.listSnapshots())) { r.valid = false; r.issues.push(m); }   // snapshot checks (Alpha 2)
       // contents check: every referenced blob exists
       const hashes = [...new Set([...w.entries.values()].filter((e) => e.type === 'file').map((e) => e.hash))];
-      const present = await idb.tx('blobs', 'readonly', (s) => Promise.all(hashes.map((x) => idb.req(s.blobs.getKey(x)))));
-      const missing = hashes.filter((x, i) => present[i] === undefined).length;
-      if (missing) { r.valid = false; r.issues.push(missing + ' file version(s) are missing from storage.'); }
+      const bs = await blobState(hashes);
+      if (bs.missing.size) { r.valid = false; r.issues.push(bs.missing.size + ' file version(s) are missing from storage.'); }
+      if (bs.corrupt.size) { r.valid = false; r.issues.push(bs.corrupt.size + ' file version(s) fail their integrity check (the stored content no longer matches its hash).'); }
       return r;
     }
 
@@ -446,7 +465,7 @@ CX.store = (function () {
     // A workspace that fails its integrity checks is always exported this way, and the result says so.
     async exportData(opts) {
       const w = await ensureFresh(this.id);
-      const salvage = !!(opts && opts.salvage) || !w.integrity.ok;
+      const asked = !!(opts && opts.salvage) || !w.integrity.ok;
       const snaps = await this.listSnapshots();
       const journal = (await this.readJournal()).map(({ ws: _w, ...r }) => r);
       const hashes = new Set();
@@ -456,11 +475,10 @@ CX.store = (function () {
       const got = await idb.tx('blobs', 'readonly', (s) => Promise.all(list.map((x) => idb.req(s.blobs.get(x)))));
       const blobs = {};
       const lost = new Set();
-      list.forEach((x, i) => {
-        if (got[i]) { blobs[x] = got[i].content; return; }
-        if (!salvage) throw new CxError('E_CORRUPT', 'Export stopped: stored content is missing for ' + x.slice(0, 19) + '…');
-        lost.add(x);
-      });
+      const damaged = new Set();   // stored content that is missing, or no longer matches its hash
+      for (let i = 0; i < list.length; i++) if (!got[i] || (await sha256(got[i].content)) !== list[i]) damaged.add(list[i]);
+      const salvage = asked || damaged.size > 0;   // a normal export of damaged content would produce a package that cannot be imported
+      for (let i = 0; i < list.length; i++) { if (damaged.has(list[i])) lost.add(list[i]); else blobs[list[i]] = got[i].content; }
       let salv = null;
       if (salvage) {
         const droppedFiles = entries.filter((e) => e.type === 'file' && lost.has(e.hash)).map((e) => e.path);
@@ -473,7 +491,7 @@ CX.store = (function () {
         }
         entries.length = 0; for (const e of keepEntries) entries.push(e);
         snapshots.length = 0; for (const sn of keepSnaps) snapshots.push(sn);
-        salv = { reason: w.integrity.ok ? 'requested' : 'integrity', issues: w.integrity.issues.slice(0, 20), original: { head: { seq: w.rec.headSeq, hash: w.rec.headHash }, root: w.rec.stateRoot },
+        salv = { reason: w.integrity.ok && !damaged.size ? 'requested' : 'integrity', issues: w.integrity.issues.slice(0, 20).concat(damaged.size ? [damaged.size + ' stored file version(s) are missing or fail their integrity check.'] : []), original: { head: { seq: w.rec.headSeq, hash: w.rec.headHash }, root: w.rec.stateRoot },
           dropped: { files: droppedFiles.slice(0, 200), snapshots: droppedSnaps.slice(0, 200) } };
       }
       return { name: w.rec.name, id: w.rec.id, createdAt: w.rec.createdAt, settings: normSettings(w.rec.settings), entries, blobs, snapshots, journal, head: { seq: w.rec.headSeq, hash: w.rec.headHash }, root: w.rec.stateRoot, salvage: salv };
