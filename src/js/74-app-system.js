@@ -16,7 +16,7 @@
       h('button', { class: 'btn sm', onclick: () => guard(exportCurrent()) }, icon('download'), h('span', { text: 'Export current' })), picker),
     h('div', { class: 'list pad' }, banner, h('div', { class: 'card' }, h('h3', { text: 'Moving from another copy of CX?' }), h('p', { class: 'muted', style: 'margin:0', text: 'Data does not follow you between web addresses. In the other copy open Workspaces, choose Export current, then choose Import here. The original is never changed.' })), list));
     picker.addEventListener('change', () => guard(importFile(picker.files[0])).finally(() => { picker.value = ''; }));
-    async function exportCurrent() { const r = await CX.pkg.exportToFile(ws()); if (r.status === 'saved') ui.toast('Exported ' + r.files + ' file(s) to ' + r.name, 'ok'); }
+    async function exportCurrent() { const r = await CX.pkg.exportToFile(ws()); if (r.status === 'saved') ui.toast((r.salvage ? 'Salvage export (this workspace failed its integrity check; ' + r.dropped + ' item(s) could not be saved): ' : 'Exported ') + r.files + ' file(s) to ' + r.name, r.salvage ? 'warn' : 'ok'); }
     async function importFile(f) {
       if (!f) return;
       if (f.size > MAX_IMPORT) throw new CX.util.CxError('E_TOO_LARGE', 'That file is larger than the 80 MiB import limit.');
@@ -25,7 +25,9 @@
         const v = await CX.pkg.validate(obj);
         if (!v.ok) { await ui.notice('Import rejected', 'This package failed validation. Nothing was changed.', v.errors); return; }
         const s = v.summary;
-        if (!(await ui.confirm('Import “' + s.name + '”?', s.files + ' files, ' + s.dirs + ' folders, ' + s.snapshots + ' snapshots, ' + s.journal + ' journal records. It becomes a NEW workspace; nothing existing is changed.', { okLabel: 'Import' }))) return;
+        const msg = s.salvage ? s.files + ' files, ' + s.dirs + ' folders, ' + s.snapshots + ' snapshots salvaged from a workspace that failed its integrity check (' + s.salvage.droppedFiles + ' file(s) and ' + s.salvage.droppedSnapshots + ' snapshot(s) could not be saved). It becomes a NEW workspace with a fresh journal that records the salvage; nothing existing is changed.'
+          : s.files + ' files, ' + s.dirs + ' folders, ' + s.snapshots + ' snapshots, ' + s.journal + ' journal records. It becomes a NEW workspace; nothing existing is changed.';
+        if (!(await ui.confirm((s.salvage ? 'Import salvaged files from “' : 'Import “') + s.name + '”?', msg, { okLabel: 'Import' }))) return;
         const w = await CX.pkg.importPackage(obj); ui.toast('Imported “' + w.name + '”.', 'ok'); await refresh(); return;
       }
       if (CX.legacy.looksLegacy(obj)) { await importLegacy(obj, 'Imported v0.9 backup'); return; }
