@@ -57,16 +57,37 @@ CX.store = (function () {
     return { valid: issues.length === 0, count: recs.length, issues, head: last ? last.hash : CX.ZERO };
   }
 
+  // ---- integrity anchors (Alpha 2) ----
+  // The workspace record anchors what storage should hold: the contents root, the journal head and its hash.
+  // This compares those anchors with what storage actually contains. It only reads; all inputs come from one transaction.
+  function integrityIssues(rec, root, head, tail) {
+    const out = [];
+    if (typeof rec.stateRoot !== 'string') out.push('The workspace record has no contents anchor.');
+    else if (rec.stateRoot !== root) out.push('The stored files do not match the workspace record\u2019s contents anchor.');
+    if (!Number.isInteger(rec.headSeq)) out.push('The workspace record has no valid journal head.');
+    else if (rec.headSeq >= 0) {
+      if (!head) out.push('The journal record at the workspace head (' + rec.headSeq + ') is missing.');
+      else if (head.hash !== rec.headHash) out.push('The journal record at the workspace head does not match the recorded head hash.');
+    }
+    if (tail > 0) out.push(tail + ' journal record(s) exist beyond the recorded workspace head.');
+    return out;
+  }
   // ---- loading ----
   async function load(id) {
-    const res = await idb.tx(['workspaces', 'entries'], 'readonly', async (s) => {
+    const res = await idb.tx(['workspaces', 'entries', 'journal'], 'readonly', async (s) => {
       const rec = await idb.req(s.workspaces.get(id));
       if (!rec) return null;
-      return { rec, ents: await idb.req(s.entries.index('ws').getAll(id)) };
+      const ents = await idb.req(s.entries.index('ws').getAll(id));
+      const ok = Number.isInteger(rec.headSeq);
+      const head = ok && rec.headSeq >= 0 ? await idb.req(s.journal.get([id, rec.headSeq])) : undefined;
+      const tail = ok ? await idb.req(s.journal.count(IDBKeyRange.bound([id, rec.headSeq + 1], [id, Number.MAX_SAFE_INTEGER]))) : 0;
+      return { rec, ents, head, tail };
     });
     if (!res) throw new CxError('E_NOT_FOUND', 'Workspace not found.');
     const w = { rec: res.rec, entries: new Map(res.ents.map((e) => [e.path, e])) };
     w.root = await stateRootOf(w.entries);
+    const issues = integrityIssues(res.rec, w.root, res.head, res.tail);
+    w.integrity = { ok: issues.length === 0, issues };
     caches.set(id, w);
     return w;
   }
@@ -91,6 +112,9 @@ CX.store = (function () {
   }
   async function commitInner(id, build, opts) {
     const w = opts.create ? null : await ensureFresh(id);
+    if (w && w.integrity && !w.integrity.ok) {   // fail closed: never extend the journal over a state that disagrees with its anchor
+      throw new CxError('E_INTEGRITY', 'The stored contents of this workspace do not match its integrity record. Changes are blocked so a damaged state is not recorded as valid. You can still read and export your files; run Verify in the Journal app for details.', { issues: w.integrity.issues });
+    }
     const plan = await build(w);
     if (plan.noop) return { records: [], root: w ? w.rec.stateRoot : null, result: plan.result };
     const entries = new Map(w ? w.entries : []);
@@ -150,7 +174,7 @@ CX.store = (function () {
       return out;
     });
     if (problems.length) { caches.delete(id); throw new CxError('E_VERIFY', 'Write verification failed: ' + problems.slice(0, 3).join('; ')); }
-    caches.set(id, { rec: next, entries, root: rootAfter });
+    caches.set(id, { rec: next, entries, root: rootAfter, integrity: { ok: true, issues: [] } });
     bus.emit('ws:changed', { id, types: (plan.events || []).map((e) => e.type), paths: [...puts.map((e) => e.path), ...dels] });
     tell({ type: 'changed', id });
     return { records, root: rootAfter, result: plan.result };
@@ -190,6 +214,7 @@ CX.store = (function () {
     get settings() { return normSettings(this.w.rec.settings); }
     get ui() { return this.w.rec.ui || null; }
     get rec() { return this.w.rec; }
+    get integrity() { return this.w.integrity; }
     stat(p) { return this.w.entries.get(p) || null; }
     exists(p) { return this.w.entries.has(p); }
     list(dir) {
@@ -331,6 +356,7 @@ CX.store = (function () {
       const recs = await this.readJournal();
       const w = await load(this.id);   // always re-read from storage: a verification must not trust the cache
       const r = await verifyRecords(recs, await stateRootOf(w.entries));
+      for (const m of w.integrity.issues) { r.valid = false; r.issues.push(m); }   // anchor checks (Alpha 2)
       // contents check: every referenced blob exists
       const hashes = [...new Set([...w.entries.values()].filter((e) => e.type === 'file').map((e) => e.hash))];
       const present = await idb.tx('blobs', 'readonly', (s) => Promise.all(hashes.map((x) => idb.req(s.blobs.getKey(x)))));
