@@ -58,9 +58,20 @@ CX.store = (function () {
   }
 
   // ---- integrity anchors (Alpha 2) ----
-  // The workspace record anchors what storage should hold: the contents root, the journal head and its hash.
-  // This compares those anchors with what storage actually contains. It only reads; all inputs come from one transaction.
-  function integrityIssues(rec, root, head, tail) {
+  // 1. The workspace record anchors what storage should hold: the contents root, the journal head and its hash.
+  // 2. A second anchor record (meta store, key 'anchor:<workspace id>') is written in the SAME transaction as every commit,
+  //    so it can only differ from the workspace record if something changed one of them outside CX.
+  // 3. A mirror in localStorage (outside IndexedDB) is written after each verified commit. It can only be BEHIND storage
+  //    (a crash between the two writes); if it is AHEAD, storage was rolled back (for example restored from an older backup).
+  // Loading compares all of these with what storage actually contains. Checks only read.
+  const anchorKey = (id) => 'anchor:' + id;
+  const mirrorKey = (id) => 'cx.anchor.' + id;
+  const mirrorRead = (id) => { try { const v = localStorage.getItem(mirrorKey(id)); return v ? JSON.parse(v) : null; } catch (_) { return null; } };
+  const mirrorWrite = (id, a) => { try { localStorage.setItem(mirrorKey(id), JSON.stringify(a)); } catch (_) { /* storage unavailable: the mirror is optional */ } };
+  const mirrorClear = (id) => { try { localStorage.removeItem(mirrorKey(id)); } catch (_) { /* nothing to clear */ } };
+  const INTEGRITY_MSG = 'The stored contents of this workspace do not match its integrity record. Changes are blocked so a damaged state is not recorded as valid. You can still read your files and export them as a salvage package; run Verify in the Journal app for details.';
+  const integrityError = (issues) => new CxError('E_INTEGRITY', INTEGRITY_MSG, { issues });
+  function integrityIssues(rec, root, head, tail, anchor, mirror) {
     const out = [];
     if (typeof rec.stateRoot !== 'string') out.push('The workspace record has no contents anchor.');
     else if (rec.stateRoot !== root) out.push('The stored files do not match the workspace record\u2019s contents anchor.');
@@ -70,23 +81,31 @@ CX.store = (function () {
       else if (head.hash !== rec.headHash) out.push('The journal record at the workspace head does not match the recorded head hash.');
     }
     if (tail > 0) out.push(tail + ' journal record(s) exist beyond the recorded workspace head.');
+    if (anchor && (anchor.seq !== rec.headSeq || anchor.hash !== rec.headHash || anchor.root !== rec.stateRoot)) {
+      out.push(anchor.seq > rec.headSeq ? 'The workspace record is older than its integrity anchor (possible rollback).' : 'The workspace record does not match its integrity anchor.');
+    }
+    if (mirror && Number.isInteger(mirror.seq) && Number.isInteger(rec.headSeq)) {
+      if (mirror.seq > rec.headSeq) out.push('This browser last recorded journal #' + mirror.seq + ' for this workspace, but storage now holds only #' + rec.headSeq + ' (possible rollback or restored backup).');
+      else if (mirror.seq === rec.headSeq && mirror.hash !== rec.headHash) out.push('The workspace head differs from the one this browser last recorded.');
+    }
     return out;
   }
   // ---- loading ----
   async function load(id) {
-    const res = await idb.tx(['workspaces', 'entries', 'journal'], 'readonly', async (s) => {
+    const res = await idb.tx(['workspaces', 'entries', 'journal', 'meta'], 'readonly', async (s) => {
       const rec = await idb.req(s.workspaces.get(id));
       if (!rec) return null;
       const ents = await idb.req(s.entries.index('ws').getAll(id));
       const ok = Number.isInteger(rec.headSeq);
       const head = ok && rec.headSeq >= 0 ? await idb.req(s.journal.get([id, rec.headSeq])) : undefined;
       const tail = ok ? await idb.req(s.journal.count(IDBKeyRange.bound([id, rec.headSeq + 1], [id, Number.MAX_SAFE_INTEGER]))) : 0;
-      return { rec, ents, head, tail };
+      const anchor = await idb.req(s.meta.get(anchorKey(id)));
+      return { rec, ents, head, tail, anchor };
     });
     if (!res) throw new CxError('E_NOT_FOUND', 'Workspace not found.');
     const w = { rec: res.rec, entries: new Map(res.ents.map((e) => [e.path, e])) };
     w.root = await stateRootOf(w.entries);
-    const issues = integrityIssues(res.rec, w.root, res.head, res.tail);
+    const issues = integrityIssues(res.rec, w.root, res.head, res.tail, res.anchor, mirrorRead(id));
     w.integrity = { ok: issues.length === 0, issues };
     caches.set(id, w);
     return w;
@@ -113,7 +132,7 @@ CX.store = (function () {
   async function commitInner(id, build, opts) {
     const w = opts.create ? null : await ensureFresh(id);
     if (w && w.integrity && !w.integrity.ok) {   // fail closed: never extend the journal over a state that disagrees with its anchor
-      throw new CxError('E_INTEGRITY', 'The stored contents of this workspace do not match its integrity record. Changes are blocked so a damaged state is not recorded as valid. You can still read and export your files; run Verify in the Journal app for details.', { issues: w.integrity.issues });
+      throw integrityError(w.integrity.issues);
     }
     const plan = await build(w);
     if (plan.noop) return { records: [], root: w ? w.rec.stateRoot : null, result: plan.result };
@@ -139,12 +158,21 @@ CX.store = (function () {
     await idb.put('intents', intent);                                     // stage
     let next;
     try {
-      next = await idb.tx(['workspaces', 'entries', 'blobs', 'snapshots', 'journal', 'intents'], 'readwrite', async (s) => {
+      next = await idb.tx(['workspaces', 'entries', 'blobs', 'snapshots', 'journal', 'intents', 'meta'], 'readwrite', async (s) => {
         const cur = await idb.req(s.workspaces.get(id));
         if (opts.create) { if (cur) throw new CxError('E_EXISTS', 'Workspace id already exists.'); }
         else {
           if (!cur) throw new CxError('E_NOT_FOUND', 'Workspace no longer exists.');
           if (cur.headHash !== w.rec.headHash) throw new CxError('E_CONFLICT', 'This workspace changed in another tab. Reload and try again.');
+          // Cheap per-write checks inside the write transaction itself (the cache may be older than storage):
+          const anc = await idb.req(s.meta.get(anchorKey(id)));
+          if (anc && (anc.seq !== cur.headSeq || anc.hash !== cur.headHash || anc.root !== cur.stateRoot)) throw integrityError(['The workspace record does not match its integrity anchor.']);
+          for (const pth of new Set([...dels, ...puts.map((e) => e.path)])) {   // entries this change touches must still be what the cache says
+            const was = w.entries.get(pth); if (!was) continue;
+            const got = await idb.req(s.entries.get([id, pth]));
+            if (!got || got.hash !== was.hash || got.type !== was.type) throw integrityError(['A stored entry (' + pth + ') changed outside CX.']);
+          }
+          if ((await idb.req(s.entries.index('ws').count(id))) !== w.entries.size) throw integrityError(['The number of stored entries differs from what CX last saw.']);
         }
         for (const b of plan.blobs || []) s.blobs.put(b);
         for (const p of dels) s.entries.delete([id, p]);
@@ -156,10 +184,15 @@ CX.store = (function () {
         const base = opts.create ? plan.ws : { ...cur, ...(plan.wsPatch || {}) };
         const n = { ...base, headSeq: head.seq, headHash: head.hash, stateRoot: rootAfter, updatedAt: now };
         s.workspaces.put(n);
+        s.meta.put({ key: anchorKey(id), ws: id, seq: head.seq, hash: head.hash, root: rootAfter, v: 1 });   // atomic with the commit
         s.intents.delete(intent.id);
         return n;
       });
-    } catch (e) { try { await idb.del('intents', intent.id); } catch (_) { /* recovery handles leftovers */ } throw e; }
+    } catch (e) {
+      try { await idb.del('intents', intent.id); } catch (_) { /* recovery handles leftovers */ }
+      if (e && e.code === 'E_INTEGRITY') caches.delete(id);   // next access reloads from storage and the gate decides
+      throw e;
+    }
     const problems = await idb.tx(['workspaces', 'journal', 'entries', 'blobs'], 'readonly', async (s) => {   // verify
       const out = [];
       const rec = await idb.req(s.workspaces.get(id));
@@ -174,6 +207,7 @@ CX.store = (function () {
       return out;
     });
     if (problems.length) { caches.delete(id); throw new CxError('E_VERIFY', 'Write verification failed: ' + problems.slice(0, 3).join('; ')); }
+    mirrorWrite(id, { seq: head.seq, hash: head.hash, root: rootAfter });
     caches.set(id, { rec: next, entries, root: rootAfter, integrity: { ok: true, issues: [] } });
     bus.emit('ws:changed', { id, types: (plan.events || []).map((e) => e.type), paths: [...puts.map((e) => e.path), ...dels] });
     tell({ type: 'changed', id });
@@ -333,6 +367,8 @@ CX.store = (function () {
         const present = await idb.tx('blobs', 'readonly', (s) => Promise.all(hashes.map((x) => idb.req(s.blobs.getKey(x)))));
         const missing = hashes.filter((x, i) => present[i] === undefined);
         if (missing.length) throw new CxError('E_CORRUPT', 'This snapshot cannot be restored: ' + missing.length + ' stored file version(s) are missing. Nothing was changed.');
+        const bad = await this._snapshotIssues(await this.readJournal(), [sn]);
+        if (bad.length) throw new CxError('E_CORRUPT', 'This snapshot fails its integrity check, so it was not restored. ' + bad[0] + ' Nothing was changed.');
         const pre = this._snapshotOf(w, 'Automatic snapshot before restoring ' + new Date(sn.created).toLocaleString(), true);
         const keep = new Set(sn.entries.map((e) => e.path));
         const dels = [...w.entries.keys()].filter((p) => p !== '/' && !keep.has(p));
@@ -347,6 +383,27 @@ CX.store = (function () {
         .then(() => { gcBlobs().catch(() => {}); });
     }
 
+    // Snapshot integrity: contents match the recorded root, every stored file version exists, and the journal has a record
+    // binding this snapshot id to the same root.
+    async _snapshotIssues(recs, snaps) {
+      const bound = new Map();
+      recs.forEach((r) => { if ((r.type === 'snapshot.created' || r.type === 'snapshot.salvaged') && r.data && typeof r.data.id === 'string') bound.set(r.data.id, r.data.root); });
+      const all = [...new Set(snaps.flatMap((sn) => sn.entries.filter((e) => e.type === 'file').map((e) => e.hash)))];
+      const here = await idb.tx('blobs', 'readonly', (s) => Promise.all(all.map((x) => idb.req(s.blobs.getKey(x)))));
+      const have = new Set(all.filter((x, i) => here[i] !== undefined));
+      const out = [];
+      for (const sn of snaps) {
+        const tag = 'Snapshot ' + String(sn.id).slice(0, 10);
+        if (sn.ws !== this.id) out.push(tag + ' belongs to a different workspace.');
+        if ((await stateRootOf(new Map(sn.entries.map((e) => [e.path, e])))) !== sn.root) out.push(tag + ' contents do not match its recorded state.');
+        if (!bound.has(sn.id)) out.push(tag + ' has no creation record in the journal.');
+        else if (bound.get(sn.id) !== sn.root) out.push(tag + ' does not match the state recorded for it in the journal.');
+        const gone = new Set(sn.entries.filter((e) => e.type === 'file' && !have.has(e.hash)).map((e) => e.hash)).size;
+        if (gone) out.push(tag + ' is missing ' + gone + ' stored file version(s).');
+      }
+      return out;
+    }
+
     // ---- journal ----
     async readJournal(limit) {
       const all = await idb.tx('journal', 'readonly', (s) => idb.req(s.journal.getAll(IDBKeyRange.bound([this.id, 0], [this.id, Number.MAX_SAFE_INTEGER]))));
@@ -357,6 +414,7 @@ CX.store = (function () {
       const w = await load(this.id);   // always re-read from storage: a verification must not trust the cache
       const r = await verifyRecords(recs, await stateRootOf(w.entries));
       for (const m of w.integrity.issues) { r.valid = false; r.issues.push(m); }   // anchor checks (Alpha 2)
+      for (const m of await this._snapshotIssues(recs, await this.listSnapshots())) { r.valid = false; r.issues.push(m); }   // snapshot checks (Alpha 2)
       // contents check: every referenced blob exists
       const hashes = [...new Set([...w.entries.values()].filter((e) => e.type === 'file').map((e) => e.hash))];
       const present = await idb.tx('blobs', 'readonly', (s) => Promise.all(hashes.map((x) => idb.req(s.blobs.getKey(x)))));
@@ -384,8 +442,11 @@ CX.store = (function () {
         if (cur) { cur.ui = ui; s.workspaces.put(cur); const c = caches.get(this.id); if (c && c.rec.headHash === cur.headHash) c.rec = cur; }   // only while the cache is still current
       });
     }
-    async exportData() {
+    // opts.salvage: tolerate missing stored content and drop what cannot be exported, instead of stopping.
+    // A workspace that fails its integrity checks is always exported this way, and the result says so.
+    async exportData(opts) {
       const w = await ensureFresh(this.id);
+      const salvage = !!(opts && opts.salvage) || !w.integrity.ok;
       const snaps = await this.listSnapshots();
       const journal = (await this.readJournal()).map(({ ws: _w, ...r }) => r);
       const hashes = new Set();
@@ -394,8 +455,28 @@ CX.store = (function () {
       const list = [...hashes];
       const got = await idb.tx('blobs', 'readonly', (s) => Promise.all(list.map((x) => idb.req(s.blobs.get(x)))));
       const blobs = {};
-      list.forEach((x, i) => { if (!got[i]) throw new CxError('E_CORRUPT', 'Export stopped: stored content is missing for ' + x.slice(0, 19) + '…'); blobs[x] = got[i].content; });
-      return { name: w.rec.name, id: w.rec.id, createdAt: w.rec.createdAt, settings: normSettings(w.rec.settings), entries, blobs, snapshots, journal, head: { seq: w.rec.headSeq, hash: w.rec.headHash }, root: w.rec.stateRoot };
+      const lost = new Set();
+      list.forEach((x, i) => {
+        if (got[i]) { blobs[x] = got[i].content; return; }
+        if (!salvage) throw new CxError('E_CORRUPT', 'Export stopped: stored content is missing for ' + x.slice(0, 19) + '…');
+        lost.add(x);
+      });
+      let salv = null;
+      if (salvage) {
+        const droppedFiles = entries.filter((e) => e.type === 'file' && lost.has(e.hash)).map((e) => e.path);
+        const keepEntries = entries.filter((e) => !(e.type === 'file' && lost.has(e.hash)));
+        const keepSnaps = [], droppedSnaps = [];
+        for (const sn of snapshots) {
+          const whole = sn.entries.every((e) => e.type !== 'file' || !lost.has(e.hash));
+          const sound = whole && (await stateRootOf(new Map(sn.entries.map((e) => [e.path, e])))) === sn.root;
+          (sound ? keepSnaps : droppedSnaps).push(sound ? sn : sn.id);
+        }
+        entries.length = 0; for (const e of keepEntries) entries.push(e);
+        snapshots.length = 0; for (const sn of keepSnaps) snapshots.push(sn);
+        salv = { reason: w.integrity.ok ? 'requested' : 'integrity', issues: w.integrity.issues.slice(0, 20), original: { head: { seq: w.rec.headSeq, hash: w.rec.headHash }, root: w.rec.stateRoot },
+          dropped: { files: droppedFiles.slice(0, 200), snapshots: droppedSnaps.slice(0, 200) } };
+      }
+      return { name: w.rec.name, id: w.rec.id, createdAt: w.rec.createdAt, settings: normSettings(w.rec.settings), entries, blobs, snapshots, journal, head: { seq: w.rec.headSeq, hash: w.rec.headHash }, root: w.rec.stateRoot, salvage: salv };
     }
   }
 
@@ -449,14 +530,16 @@ CX.store = (function () {
   async function getActive() { const m = await idb.get('meta', 'active'); return m ? m.value : null; }
   const setActive = (id) => idb.put('meta', { key: 'active', value: id });
   async function deleteWorkspace(id) {
-    await withLock(() => idb.tx(['workspaces', 'entries', 'snapshots', 'journal', 'intents'], 'readwrite', async (s) => {
+    await withLock(() => idb.tx(['workspaces', 'entries', 'snapshots', 'journal', 'intents', 'meta'], 'readwrite', async (s) => {
       s.workspaces.delete(id);
+      s.meta.delete(anchorKey(id));
       const ek = await idb.req(s.entries.index('ws').getAllKeys(id)); ek.forEach((k) => s.entries.delete(k));
       const sk = await idb.req(s.snapshots.index('ws').getAllKeys(id)); sk.forEach((k) => s.snapshots.delete(k));
       s.journal.delete(IDBKeyRange.bound([id, 0], [id, Number.MAX_SAFE_INTEGER]));
       const ik = await idb.req(s.intents.getAll()); ik.filter((i) => i.ws === id).forEach((i) => s.intents.delete(i.id));
     }));
     caches.delete(id);
+    mirrorClear(id);
     tell({ type: 'deleted', id });
     await gcBlobs().catch(() => {});
     bus.emit('ws:deleted', { id });
