@@ -700,6 +700,40 @@ function v09Fixture(tamper) {
     await p.context().close();
   }));
 
+  await test('30. Alpha 2: writes fail closed when stored state disagrees with the workspace anchor; reading and exporting still work', async () => {
+    const run = (p, fn, ...a) => ev(p, async ([src, args]) => (new Function('return ' + src)())(...args), [fn.toString(), a]);
+    const attempt = (p) => ev(p, async () => { try { await CX.shell.ws().createFile('/c.txt', 'c'); return 'written'; } catch (e) { return e.code || String(e); } });
+    const snap = (p) => ev(p, async () => { const w = CX.shell.ws(); const rec = await CX.idb.get('workspaces', w.id); return { seq: rec.headSeq, head: rec.headHash, journal: (await w.readJournal()).length, hasC: (await CX.idb.get('entries', [w.id, '/c.txt'])) !== undefined }; });
+    const fresh = async () => { const p = await newPage(); await ev(p, async () => { const w = CX.shell.ws(); await w.createFile('/a.txt', 'a'); await w.createFile('/b.txt', 'b'); }); return p; };
+    // control: a healthy workspace reloaded from storage still accepts writes
+    const ok = await fresh(); await boot(ok);
+    check(await attempt(ok) === 'written', 'healthy workspace accepts a write after reload');
+    check((await journalOk(ok)).valid, 'healthy workspace verifies after the write');
+    await ok.context().close();
+    const cases = {
+      'file removed outside CX': async () => { const id = CX.shell.ws().id; await CX.idb.tx('entries', 'readwrite', async (s) => { s.entries.delete([id, '/a.txt']); }); },
+      'file hash altered outside CX': async () => { const id = CX.shell.ws().id; await CX.idb.tx('entries', 'readwrite', async (s) => { const e = await CX.idb.req(s.entries.get([id, '/a.txt'])); e.hash = 'sha256:' + 'e'.repeat(64); s.entries.put(e); }); },
+      'workspace anchor (stateRoot) altered': async () => { const rec = await CX.idb.get('workspaces', CX.shell.ws().id); await CX.idb.put('workspaces', { ...rec, stateRoot: 'sha256:' + '0'.repeat(64) }); },
+      'head pointer rolled back behind the journal': async () => { const id = CX.shell.ws().id; const rec = await CX.idb.get('workspaces', id); const prev = await CX.idb.get('journal', [id, rec.headSeq - 1]); await CX.idb.put('workspaces', { ...rec, headSeq: rec.headSeq - 1, headHash: prev.hash }); },
+      'journal head record deleted': async () => { const id = CX.shell.ws().id; const rec = await CX.idb.get('workspaces', id); await CX.idb.del('journal', [id, rec.headSeq]); },
+    };
+    for (const [name, tamper] of Object.entries(cases)) {
+      const p = await fresh();
+      await run(p, tamper); await boot(p);                                  // reload: the new page must trust storage, not a cache
+      const before = await snap(p);
+      const code = await attempt(p);
+      check(code === 'E_INTEGRITY', name + ': write must be refused with E_INTEGRITY, got ' + code);
+      const after = await snap(p);
+      check(JSON.stringify(after) === JSON.stringify(before) && !after.hasC, name + ': nothing changed: ' + JSON.stringify([before, after]));
+      const v = await journalOk(p);
+      check(!v.valid, name + ': verify still reports the damage: ' + v.issues.join('|'));
+      check(await ev(p, async () => { const i = CX.shell.ws().integrity; return !i.ok && i.issues.length > 0; }), name + ': integrity state exposed');
+      if (name !== 'file hash altered outside CX') check(await read(p, '/b.txt') === 'b', name + ': intact files still readable');
+      if (name === 'file removed outside CX') check(await ev(p, async () => (await CX.shell.ws().exportData()).entries.length), 'export still works for salvage');
+      await p.context().close();
+    }
+  });
+
   await browser.close(); if (srv) srv.close();
   const pass = results.filter((r) => r.ok).length, skipped = results.filter((r) => r.skipped).length;
   console.log('\n' + pass + '/' + results.length + ' tests passed' + (skipped ? ' (' + skipped + ' skipped)' : ''));
