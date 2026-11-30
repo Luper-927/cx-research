@@ -198,7 +198,7 @@ CX.shell = (function () {
       { label: 'New workspace…', ic: 'plus', run: createWorkspaceFlow },
       ...list.filter((w) => !S.ws || w.id !== S.ws.id).map((w) => ({ label: 'Switch to ' + w.name, ic: 'grid', run: () => switchWorkspace(w.id) })),
       { label: 'Create snapshot', ic: 'snap', run: async () => { try { await S.ws.createSnapshot('Palette snapshot'); ui.toast('Snapshot created', 'ok'); } catch (e) { ui.fail(e); } } },
-      { label: 'Export workspace', ic: 'download', run: async () => { try { const r = await CX.pkg.exportToFile(S.ws); if (r.status === 'saved') ui.toast('Exported ' + r.name, 'ok'); } catch (e) { ui.fail(e); } } },
+      { label: 'Export workspace', ic: 'download', run: async () => { try { const r = await CX.pkg.exportToFile(S.ws); if (r.status === 'saved') ui.toast((r.salvage ? 'Salvage export (this workspace failed its integrity check): ' : 'Exported ') + r.name, r.salvage ? 'warn' : 'ok'); } catch (e) { ui.fail(e); } } },
       { label: 'Verify journal', ic: 'journal', run: () => { openApp('journal', { verify: true }); } },
       { label: 'Toggle light/dark theme', ic: 'moon', run: toggleTheme },
     ];
