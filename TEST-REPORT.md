@@ -64,3 +64,19 @@ Measured performance (sandbox machine, Chromium; a phone will be slower). 300 fi
 2,000 files: {"files": 2000, "createMsMedian": 3, "createMsP95": 9.9, "createMsMax": 75.4, "verifyMs": 212, "verifyValid": true, "journalRecords": 2003, "searchMs": 134, "searchHits": 40, "snapshotCreateMs": 19, "restoreMs": 771, "restoredFiles": 2001, "exportBuildMs": 205, "exportMiB": 3.44, "importValidateMs": 172, "importValid": true, "importWriteMs": 1115, "importedVerify": true, "renderRowsMs": 90, "rowsRendered": 2000, "storage": {"blobs": 2201, "blobMiB": 0.96}}
 
 Contrast: all 26 checks pass (text 4.5, focus and borders 3). Lowest text ratio 4.81.
+
+## Alpha 2: integrity gate and salvage (what was actually run)
+`node tests/run.js` on a plain local server (not the `PREFIX=/cx-research/` sub-path run), Chromium through Playwright, build `43555ceade15`: **34/34 passed**.
+
+| Test | Result |
+|---|---|
+| 30. Writes fail closed when stored state disagrees with the workspace anchor; reading and exporting still work | PASS |
+| 31. An untouched stored entry changed outside CX while the tab stays open: the next normal write is refused and nothing moves (hash altered, type altered, entry swapped with the count unchanged; second attempt refused too; verify and reload still report it) | PASS |
+| 32. A workspace that fails its integrity check exports as a salvage package and imports as a new, verifying workspace (3 damage cases); six forged or inconsistent salvage packages are refused and change nothing | PASS |
+| 33. File content changed in place in storage is caught by verify and the snapshot checks, blocks a restore, and exports as a salvage package that imports | PASS |
+
+Tests 31, 32 and 33 were also run against the Alpha 2 code from the previous upload, before these changes, and all three FAILED there. Test 31 failed because the write was accepted; test 32 failed on that code (a separate probe showed import rejecting the exported package in all three damage cases); test 33 failed because verify reported a workspace with altered content as valid.
+
+Not run: the `PREFIX=/cx-research/` run, a real GitHub Pages deployment, `tests/scale.js`.
+
+Known and unchanged: `scripts/verify-sources.js` reports `.gitignore` and `.github/workflows/pages.yml` as missing, because the repository has them without the leading dot (`gitignore`, `github/workflows/pages.yml`). The write gate does not re-hash file content (see README); verify and export report damaged content.
