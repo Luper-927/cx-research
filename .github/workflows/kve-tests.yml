@@ -1,0 +1,25 @@
+name: kve-tests
+on:
+  push:
+    paths: ['kve/**', '.github/workflows/kve-tests.yml']
+  workflow_dispatch:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Required files must exist
+        run: |
+          for f in kve/cbor.mjs kve/ed25519.mjs kve/cbor.test.mjs kve/ed25519.test.mjs kve/cbor.vectors.json; do
+            test -f "$f" || { echo "MISSING REQUIRED FILE: $f"; exit 1; }
+          done
+      - name: Run tests (fail if any are skipped or missing)
+        run: |
+          node --test kve/cbor.test.mjs kve/ed25519.test.mjs > test-output.txt 2>&1 || { cat test-output.txt; exit 1; }
+          cat test-output.txt
+          n=$(grep -E '^# tests ' test-output.txt | awk '{print $3}')
+          test "${n:-0}" -ge 102 || { echo "Expected at least 102 tests, ran ${n:-0}"; exit 1; }
+          grep -qE '^# skipped 0$' test-output.txt || { echo "Some tests were skipped"; exit 1; }
