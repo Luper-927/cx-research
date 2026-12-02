@@ -1,7 +1,7 @@
 name: validity-tests
 on:
   push:
-    paths: ['validity/**']
+    paths: ['validity/**', '.github/workflows/validity-tests.yml']
   workflow_dispatch:
 jobs:
   test:
@@ -11,4 +11,15 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: node --test validity/engine.test.mjs validity/vectors.test.mjs
+      - name: Required files must exist
+        run: |
+          for f in validity/engine.mjs validity/engine.test.mjs validity/vectors.test.mjs validity/core.vectors.json; do
+            test -f "$f" || { echo "MISSING REQUIRED FILE: $f"; exit 1; }
+          done
+      - name: Run tests (fail if any are skipped or missing)
+        run: |
+          node --test validity/engine.test.mjs validity/vectors.test.mjs > test-output.txt 2>&1 || { cat test-output.txt; exit 1; }
+          cat test-output.txt
+          n=$(grep -E '^# tests ' test-output.txt | awk '{print $3}')
+          test "${n:-0}" -ge 39 || { echo "Expected at least 39 tests, ran ${n:-0}"; exit 1; }
+          grep -qE '^# skipped 0$' test-output.txt || { echo "Some tests were skipped"; exit 1; }
